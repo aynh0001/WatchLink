@@ -30,6 +30,26 @@ class NetDiagTest {
     }
 
     @Test
+    fun `25 位掩码只扫自己那一半地址`() {
+        // 热点网关偶尔会分在 /25 里，扫错半边会漏掉手表
+        val hosts = NetDiag.hostsInSubnet("192.168.43.130", 25)
+        assertEquals(125, hosts.size)
+        assertTrue(hosts.contains("192.168.43.129"))
+        assertFalse(hosts.contains("192.168.43.100"))
+        assertFalse(hosts.contains("192.168.43.255"))
+    }
+
+    @Test
+    fun `常见热点网卡名都能识别`() {
+        listOf("ap0", "softap0", "wlan1", "swlan0", "ap_br_wlan2").forEach { name ->
+            assertTrue("$name 应识别为热点", NetDiag.LocalAddress(name, "192.168.43.1", 24).isHotspot)
+        }
+        listOf("wlan0", "eth0", "tun0").forEach { name ->
+            assertFalse("$name 不应识别为热点", NetDiag.LocalAddress(name, "192.168.1.2", 24).isHotspot)
+        }
+    }
+
+    @Test
     fun `点对点网段不展开`() {
         assertTrue(NetDiag.hostsInSubnet("192.168.1.1", 31).isEmpty())
         assertTrue(NetDiag.hostsInSubnet("192.168.1.1", 32).isEmpty())

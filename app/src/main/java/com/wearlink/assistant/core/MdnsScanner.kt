@@ -178,15 +178,17 @@ class MdnsScanner(private val onResult: (List<DiscoveredService>) -> Unit) {
     }
 
     private fun sendRound(fullScan: Boolean) {
-        val qu = DnsSd.buildQuery(SERVICE_TYPES, unicast = true)
-        val groupQuery = DnsSd.buildQuery(SERVICE_TYPES, unicast = false)
+        // 每个服务类型单独一个包：有些 mDNS 实现只解析 question 段的第一条，
+        // 把两个类型塞进一个包会让后一个永远查不到
+        val unicastQueries = SERVICE_TYPES.map { DnsSd.buildQuery(listOf(it), unicast = true) }
+        val groupQueries = SERVICE_TYPES.map { DnsSd.buildQuery(listOf(it), unicast = false) }
         val group = InetAddress.getByName(GROUP_ADDRESS)
 
         // 1) 每张网卡：组播 QU（应答单播回来）
         channels.toList().forEach { ch ->
             val socket = ch.socket ?: return@forEach
-            runCatching {
-                socket.send(DatagramPacket(qu, qu.size, group, MDNS_PORT))
+            unicastQueries.forEach { query ->
+                runCatching { socket.send(DatagramPacket(query, query.size, group, MDNS_PORT)) }
             }
         }
 
@@ -194,9 +196,11 @@ class MdnsScanner(private val onResult: (List<DiscoveredService>) -> Unit) {
         val rx = rxSocket
         if (rx != null) {
             channels.toList().forEach { ch ->
-                runCatching {
-                    rx.networkInterface = ch.iface
-                    rx.send(DatagramPacket(groupQuery, groupQuery.size, group, MDNS_PORT))
+                groupQueries.forEach { query ->
+                    runCatching {
+                        rx.networkInterface = ch.iface
+                        rx.send(DatagramPacket(query, query.size, group, MDNS_PORT))
+                    }
                 }
             }
         }
@@ -206,42 +210,57 @@ class MdnsScanner(private val onResult: (List<DiscoveredService>) -> Unit) {
             // 热点网卡排前面：手表基本都挂在热点上，先扫它能早半秒出结果
             channels.toList()
                 .sortedByDescending { it.hotspot }
-                .forEach { ch -> runCatching { scanSubnet(ch, qu) } }
+                .forEach { ch -> runCatching { scanSubnet(ch, unicastQueries) } }
         }
     }
 
-    /** 对网段内每个地址发一条单播查询。254 个包分批发，避免瞬时打爆热点。 */
-    private fun scanSubnet(ch: Channel, query: ByteArray) {
+    /** 对网段内每个地址发一条单播查询。254 个地址分批发，避免瞬时打爆热点。 */
+    private fun scanSubnet(ch: Channel, queries: List<ByteArray>) {
         val socket = ch.socket ?: return
+        if (socket.isClosed) return
         val hosts = NetDiag.hostsInSubnet(ch.localIp, ch.prefix)
+        var failures = 0
         hosts.forEachIndexed { index, host ->
-            if (!running.get()) return
-            runCatching {
-                val address = InetAddress.getByName(host)
-                socket.send(DatagramPacket(query, query.size, address, MDNS_PORT))
+            if (!running.get() || socket.isClosed) return
+            val address = runCatching { InetAddress.getByName(host) }.getOrNull()
+                ?: return@forEachIndexed
+            var sent = false
+            queries.forEach { query ->
+                if (runCatching {
+                        socket.send(DatagramPacket(query, query.size, address, MDNS_PORT))
+                    }.isSuccess
+                ) sent = true
             }
-            // 每 48 个包让一下，别人家的热点不至于因为一次扫描卡顿
-            if (index % 48 == 47) runCatching { Thread.sleep(6) }
+            // 连续多个地址都发不出去，多半是这张网卡已经没了，别再空转两百多次
+            failures = if (sent) 0 else failures + 1
+            if (failures >= 8) return
+            // 每 32 个地址让一下，别人家的热点不至于因为一次扫描卡顿
+            if (index % 32 == 31) runCatching { Thread.sleep(6) }
         }
     }
 
     // ------------------------------------------------------------------ 网卡管理
 
-    /** 枚举当前网卡，给新出现的建通道（先开 App 再开热点就是这种情况），消失的关掉。 */
+    /** 枚举当前网卡，给新出现的建通道（先开 App 再开热点就是这种情况），消失的重建。 */
     private fun syncChannels() {
+        // 关开热点时 ap0 会消失再出现，IP 往往还是 192.168.43.1。只比 IP 会把旧 socket 留下来，
+        // 而它绑定的地址早就失效了，扫描会全部静默失败——所以必须看网卡本身还活着没。
+        channels.toList().forEach { ch ->
+            val alive = runCatching { ch.iface.isUp }.getOrDefault(false) &&
+                ch.socket?.isClosed == false
+            if (!alive) {
+                channels.remove(ch)
+                runCatching { ch.socket?.close() }
+                ch.thread?.interrupt()
+                joined.remove(ch.iface.name)
+            }
+        }
+
         val locals = NetDiag.localAddresses()
         val existing = channels.toList()
-
         locals.forEach { local ->
             if (existing.any { it.localIp == local.ip }) return@forEach
             createChannel(local)?.let { channels.add(it) }
-        }
-
-        val alive = locals.map { it.ip }.toSet()
-        existing.filter { it.localIp !in alive }.forEach { ch ->
-            channels.remove(ch)
-            runCatching { ch.socket?.close() }
-            ch.thread?.interrupt()
         }
     }
 
@@ -252,7 +271,7 @@ class MdnsScanner(private val onResult: (List<DiscoveredService>) -> Unit) {
                 reuseAddress = true
                 // 绑定源地址：这样单播与组播都必定从这张网卡出去
                 bind(InetSocketAddress(local.ip, 0))
-                soTimeout = 300
+                soTimeout = 800
                 runCatching { networkInterface = iface }
             }
         }.getOrNull() ?: return null

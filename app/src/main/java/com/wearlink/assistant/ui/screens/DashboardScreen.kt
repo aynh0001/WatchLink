@@ -639,9 +639,9 @@ private fun SettingsSheet(vm: WatchViewModel, onDismiss: () -> Unit) {
             Spacer(Modifier.height(18.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
-                    Text("启动时自动重连", style = MaterialTheme.typography.titleSmall)
+                    Text("端口变化自动找回", style = MaterialTheme.typography.titleSmall)
                     Text(
-                        "使用上次连接的 IP 与端口",
+                        "连接失败时自动重新发现端口，不用重新配对",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

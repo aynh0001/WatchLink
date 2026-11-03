@@ -25,9 +25,13 @@ object NetDiag {
         val ip: String,
         val prefix: Int
     ) {
-        /** 热点网卡通常叫 ap0 / softap0 / wlan1 / ap_br_wlan2，名字里带 ap 或 soft。 */
+        /**
+         * 热点网卡在不同 ROM 上叫法差别很大：ap0 / softap0 / wlan1 / swlan0 / ap_br_wlan2。
+         * 这个标记只用于「优先扫它」和提示文案，判断错了不影响功能。
+         */
         val isHotspot: Boolean
-            get() = iface.startsWith("ap") || iface.contains("softap") || iface.startsWith("swlan")
+            get() = iface.startsWith("ap") || iface.contains("softap") ||
+                iface.startsWith("swlan") || iface.startsWith("wlan1")
     }
 
     // 发现回调一秒能触发好几次，网卡枚举有系统调用开销，缓存两秒足够
@@ -55,7 +59,13 @@ object NetDiag {
     private fun enumerateAddresses(): List<LocalAddress> = runCatching {
         Collections.list(NetworkInterface.getNetworkInterfaces())
             .filter { it.isUp && !it.isLoopback }
-            .filterNot { it.name.startsWith("rmnet") || it.name.startsWith("ccmni") }
+            // 蜂窝与 VPN 虚拟网卡都排除：前者扫了没意义，后者会把一个 10.x 的假网段
+            // 加进扫描列表，白白多发几百个包，还可能把 VPN 里的地址当成手表
+            .filterNot {
+                it.name.startsWith("rmnet") || it.name.startsWith("ccmni") ||
+                    it.name.startsWith("tun") || it.name.startsWith("ppp") ||
+                    it.name.startsWith("ipsec")
+            }
             .flatMap { iface ->
                 (iface.interfaceAddresses ?: emptyList()).mapNotNull { info ->
                     val addr = info.address
@@ -108,7 +118,7 @@ object NetDiag {
 
     // ------------------------------------------------------------------ TCP 预检
 
-    enum class Probe { OPEN, REFUSED, TIMEOUT, UNREACHABLE, ERROR }
+    enum class Probe { OPEN, REFUSED, TIMEOUT, UNREACHABLE, BLOCKED, ERROR }
 
     /**
      * 连接端口是否真的有服务在听。
@@ -130,8 +140,12 @@ object NetDiag {
             if (e.message?.contains("unreachable", true) == true) Probe.UNREACHABLE else Probe.REFUSED
         } catch (_: NoRouteToHostException) {
             Probe.UNREACHABLE
-        } catch (_: IOException) {
-            Probe.ERROR
+        } catch (_: SecurityException) {
+            // Android 16+ 没给「本地网络」权限时，socket 会直接抛 SecurityException
+            Probe.BLOCKED
+        } catch (e: IOException) {
+            val msg = e.message.orEmpty()
+            if (msg.contains("EPERM") || msg.contains("EACCES")) Probe.BLOCKED else Probe.ERROR
         }
     }
 
@@ -150,6 +164,9 @@ object NetDiag {
                     "请确认手表「无线调试」仍开着，并关掉手机的 VPN / 私人 DNS 后重试"
             }
         }
+        Probe.BLOCKED ->
+            "系统拦截了本地网络访问。请在弹窗里选择「允许」，或到 设置 → 应用 → 腕联 → 权限 " +
+                "里开启「本地网络」后重试"
         Probe.ERROR -> "无法连接到 $ip:$port，请检查 IP 与端口是否填写正确"
     }
 

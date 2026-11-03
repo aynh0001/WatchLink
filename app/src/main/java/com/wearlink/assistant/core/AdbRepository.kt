@@ -131,9 +131,10 @@ class AdbRepository(private val context: Context) {
                 // 先花 1.2 秒确认端口上真的有服务。热点场景里 IP 写错时，
                 // 不预检就要等 Kadb 的 10 秒连接超时才报错，体验上像卡死。
                 val probe = NetDiag.probeTcp(ip.trim(), port, 1200)
-                if (probe == NetDiag.Probe.REFUSED ||
-                    probe == NetDiag.Probe.TIMEOUT ||
-                    probe == NetDiag.Probe.UNREACHABLE
+                // ERROR 只代表预检本身出了意外（比如瞬时 IO 异常），还是让 Kadb 完整试一次；
+                // 其余四种都是明确的「连不上」，提前报错能省掉十几秒等待
+                if (probe == NetDiag.Probe.REFUSED || probe == NetDiag.Probe.TIMEOUT ||
+                    probe == NetDiag.Probe.UNREACHABLE || probe == NetDiag.Probe.BLOCKED
                 ) {
                     throw LocalizedException(NetDiag.describeProbe(probe, ip.trim(), port))
                 }
@@ -627,6 +628,8 @@ class AdbRepository(private val context: Context) {
         val message = error.message.orEmpty()
         val name = error::class.java.simpleName
         return when {
+            error is SecurityException || message.contains("EPERM", true) || message.contains("EACCES", true) ->
+                "系统拦截了本地网络访问。请在弹窗里选「允许」，或到 设置 → 应用 → 腕联 → 权限 里开启「本地网络」"
             message.contains("unauthorized", true) -> "手表未授权，请在手表弹窗中点击「允许」"
             message.contains("Connection refused", true) -> "端口拒绝连接，无线调试端口可能已变化，请重新打开手表无线调试"
             error is TimeoutCancellationException -> "连接超时，请确认手机与手表在同一 Wi-Fi，且手表已点「允许」调试"

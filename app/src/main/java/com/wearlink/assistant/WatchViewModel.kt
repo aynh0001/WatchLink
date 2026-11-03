@@ -28,6 +28,7 @@ import com.wearlink.assistant.data.ShellInputResult
 import com.wearlink.assistant.data.TerminalEntry
 import com.wearlink.assistant.data.WatchDevice
 import com.wearlink.assistant.ui.theme.ThemeMode
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -63,9 +64,13 @@ data class WatchUiState(
     val paired: Boolean = false,
     val error: String? = null,
 
-    val discoveryOn: Boolean = true,
+    /** 默认关：扫描会访问局域网，Android 16 起会触发系统「本地网络」授权框，必须由用户主动开启。 */
+    val discoveryOn: Boolean = false,
     val discovering: Boolean = false,
     val discovered: List<DiscoveredService> = emptyList(),
+
+    /** 「本地网络」权限是否已授予。false 时连接页会显示去授权的入口。 */
+    val localNetGranted: Boolean = true,
 
     val apps: List<InstalledApp> = emptyList(),
     val appsLoading: Boolean = false,
@@ -112,6 +117,8 @@ class WatchViewModel(application: Application) : AndroidViewModel(application) {
             terminalHistory = prefs.terminalHistory,
             themeMode = prefs.themeMode,
             autoConnect = prefs.autoConnect,
+            // 一开始就带上真实权限状态，避免首次进页面闪一下「已授权」
+            localNetGranted = hasLocalNetworkPermission(),
             device = repo.currentDevice,
             conn = repo.state.value
         )
@@ -123,6 +130,9 @@ class WatchViewModel(application: Application) : AndroidViewModel(application) {
     /** 用户主动断开后，心跳不应再把连接自动拉起来。 */
     @Volatile
     private var manualDisconnect = false
+
+    /** 「自动发现」开关的操作序号，用来丢弃等待权限期间已被撤销的那次操作。 */
+    private var discoverySeq = 0
     val events = _events.receiveAsFlow()
 
     init {
@@ -137,28 +147,58 @@ class WatchViewModel(application: Application) : AndroidViewModel(application) {
             app.discovery.services.collect { list -> onDiscovered(list) }
         }
 
-        // 一进应用就开始扫：用户切到「连接」页时列表里通常已经有结果了，
-        // 而不是等他打开开关才开始第一轮查询
-        viewModelScope.launch { app.discovery.start() }
+        // 刻意不在这里启动 mDNS，也不自动重连。
+        //
+        // Android 16 / ColorOS 的「本地网络」是按进程会话授权的：应用一起来就发组播、
+        // 建 TCP，系统就会弹一次「腕联想要连接到本地网络中的设备」，用户每次开 App 都被拦一次。
+        // 改成只有用户点「连接手表 / 重新扫描 / 打开自动发现」时才触网，弹窗时机可预期。
+        refreshLocalNetPermission()
+    }
 
-        // 自动重连上次设备：先用记住的端口，端口失效再自动找回
-        val saved = prefs.device
-        if (saved != null && prefs.autoConnect) {
-            viewModelScope.launch {
-                _state.update { it.copy(connecting = true, searching = true) }
-                val result = connectSmart(saved)
-                _state.update { it.copy(connecting = false, searching = false) }
-                result.onSuccess { device ->
-                    manualDisconnect = false
-                    _state.update { s -> s.copy(device = device, paired = true, savedDevice = device) }
-                    prefs.device = device
-                    loadInfo(silent = true)
-                    loadApps()
-                }.onFailure { error ->
-                    log("自动重连失败：${error.message}")
-                }
+    /** 系统设置里改过权限、或系统对话框返回后，同步一次状态给界面用。 */
+    fun refreshLocalNetPermission() {
+        val granted = hasLocalNetworkPermission()
+        _state.update { if (it.localNetGranted == granted) it else it.copy(localNetGranted = granted) }
+    }
+
+    /**
+     * 动作前确保有本地网络权限。已授予直接返回，否则弹系统对话框并等用户选择。
+     * 用户拒绝时给出可照做的提示，不让界面空转。
+     */
+    private suspend fun ensureLocalNetwork(): Boolean {
+        if (hasLocalNetworkPermission()) {
+            _state.update { it.copy(localNetGranted = true) }
+            return true
+        }
+        val request = app.requestLocalNetwork
+        val granted = if (request == null) {
+            // Activity 已销毁（比如从最近任务里滑掉），这次请求没意义
+            false
+        } else {
+            try {
+                request()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                false
             }
         }
+        _state.update { it.copy(localNetGranted = granted) }
+        if (!granted) {
+            _state.update {
+                it.copy(
+                    error = "没有「本地网络」权限，无法扫描或连接手表。" +
+                        "请点页面上方的权限提示条授权，或到系统设置 → 应用 → 腕联 → 权限里允许"
+                )
+            }
+        }
+        return granted
+    }
+
+    /** 用户主动点「授予本地网络权限」时调用。 */
+    fun requestLocalNetworkNow() {
+        if (_state.value.connecting || _state.value.pairing) return
+        viewModelScope.launch { ensureLocalNetwork() }
     }
 
     // ------------------------------------------------------------- 表单输入
@@ -213,13 +253,27 @@ class WatchViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun toggleDiscovery(enabled: Boolean) {
-        _state.update { it.copy(discoveryOn = enabled, discovering = enabled) }
-        if (enabled) {
+        // 等系统权限框期间用户可能又把开关关掉，这里用一个序号丢弃过期的结果
+        val seq = ++discoverySeq
+        if (!enabled) {
+            _state.update {
+                it.copy(discoveryOn = false, discovering = false, discovered = emptyList())
+            }
+            app.discovery.stop()
+            return
+        }
+        viewModelScope.launch {
+            // 用户主动打开开关，才申请权限、才发第一包组播
+            if (!ensureLocalNetwork()) {
+                if (seq == discoverySeq) {
+                    _state.update { it.copy(discoveryOn = false, discovering = false) }
+                }
+                return@launch
+            }
+            if (seq != discoverySeq) return@launch
+            _state.update { it.copy(discoveryOn = true, discovering = true, error = null) }
             app.discovery.start()
             log("开始局域网发现")
-        } else {
-            app.discovery.stop()
-            _state.update { it.copy(discovered = emptyList()) }
         }
     }
 
@@ -242,6 +296,7 @@ class WatchViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         viewModelScope.launch {
+            if (!ensureLocalNetwork()) return@launch
             _state.update { it.copy(pairing = true, error = null) }
             val result = repo.pair(current.ip, port, current.code)
             _state.update { it.copy(pairing = false) }
@@ -255,7 +310,7 @@ class WatchViewModel(application: Application) : AndroidViewModel(application) {
 
                 // 配对只是交换密钥，真正连上还得找连接端口；这里一步做完，用户不用再手动点
                 _state.update { it.copy(connecting = true, searching = true) }
-                val service = rediscoverConnect(current.ip)
+                val service = rediscoverConnect(current.ip, force = true)
                 if (service == null) {
                     _state.update {
                         it.copy(
@@ -303,6 +358,7 @@ class WatchViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         viewModelScope.launch {
+            if (!ensureLocalNetwork()) return@launch
             _state.update { it.copy(connecting = true, error = null) }
             val result = repo.connect(current.ip, port)
             _state.update { it.copy(connecting = false) }
@@ -321,6 +377,7 @@ class WatchViewModel(application: Application) : AndroidViewModel(application) {
     fun connectSaved() {
         val saved = _state.value.savedDevice ?: prefs.device ?: return
         viewModelScope.launch {
+            if (!ensureLocalNetwork()) return@launch
             _state.update { it.copy(connecting = true, searching = true, error = null) }
             val result = connectSmart(saved)
             _state.update { it.copy(connecting = false, searching = false) }
@@ -339,11 +396,14 @@ class WatchViewModel(application: Application) : AndroidViewModel(application) {
 
     /** 强制丢弃缓存、重新扫描端口再连接（端口变化或换了网络时用）。 */
     fun rescanAndConnect() {
+        if (_state.value.connecting) return
         viewModelScope.launch {
+            if (!ensureLocalNetwork()) return@launch
             _state.update { it.copy(connecting = true, searching = true, error = null) }
             ensureDiscovery()
+            // 「重新扫描连接」的目的就是找回变化后的端口，用缓存等于没重扫
+            app.discovery.refresh()
             val saved = _state.value.savedDevice ?: prefs.device
-            // 上面已经 refresh 过了，这里不要再刷一次，否则会把刚开始的扫描结果清掉
             val service = rediscoverConnect(saved?.ip.orEmpty(), force = false)
             if (service == null) {
                 _state.update {
@@ -382,6 +442,7 @@ class WatchViewModel(application: Application) : AndroidViewModel(application) {
         }
         _state.update { it.copy(ip = service.host, connectPort = service.port.toString(), error = null) }
         viewModelScope.launch {
+            if (!ensureLocalNetwork()) return@launch
             _state.update { it.copy(connecting = true) }
             val result = repo.connect(service.host, service.port)
             _state.update { it.copy(connecting = false) }
@@ -426,13 +487,40 @@ class WatchViewModel(application: Application) : AndroidViewModel(application) {
      * 手表的无线调试端口在 adbd 重启后会变，但配对密钥是持久的，所以只是「换端口」，不需要重新配对。
      */
     private suspend fun connectSmart(target: WatchDevice): Result<WatchDevice> {
-        val direct = repo.connect(target.ip, target.connectPort)
-        if (direct.isSuccess) return direct
+        // 没开 Wi-Fi 也没开热点时，扫也是白扫，直接说清楚，别让用户等 8 秒
+        if (NetDiag.localAddresses().isEmpty()) {
+            return Result.failure(
+                IOException("手机当前没有局域网地址。请先连上 Wi-Fi，或打开个人热点让手表连上后再试")
+            )
+        }
+
+        // 换了网络（家里 Wi-Fi → 手机热点）后旧 IP 必然不通。先看网段：
+        // 不在任何网段就跳过直连，省掉一次 1.2 秒的必然失败
+        val stale = NetDiag.subnetMismatchHint(target.ip) != null
+        if (!stale) {
+            val direct = repo.connect(target.ip, target.connectPort)
+            if (direct.isSuccess) return direct
+            // 用户关掉「端口变化自动找回」时直接返回主连接的错误，不要白等一轮扫描
+            if (!prefs.autoConnect) return direct
+        } else {
+            log("手表地址 ${target.ip} 不在本机网段，直接重新发现")
+        }
 
         log("端口 ${target.connectPort} 不可用，开始重新发现")
-        val service = rediscoverConnect(target.ip)
+        // 直连都失败了，缓存里的旧端口肯定没用，强制重扫
+        val service = rediscoverConnect(target.ip, force = true)
             ?: return Result.failure(IOException(discoveryErrorMessage()))
-        if (service.host == target.ip && service.port == target.connectPort) return direct
+        if (service.host == target.ip && service.port == target.connectPort) {
+            // 重新发现的还是同一个地址端口，说明问题不在端口（多半是无线调试关着或 IP 过期）。
+            // 这里没有 direct 可返回（可能压根没直连过），给一句能照做的提示。
+            return Result.failure(
+                IOException(
+                    NetDiag.subnetMismatchHint(target.ip)
+                        ?: "手表在 ${target.ip}:${target.connectPort} 上没有响应，" +
+                        "请确认手表「无线调试」已打开，并与手机处于同一网络"
+                )
+            )
+        }
 
         prefs.lastConnectPort = service.port.toString()
         _state.update { it.copy(ip = service.host, connectPort = service.port.toString()) }
@@ -468,7 +556,7 @@ class WatchViewModel(application: Application) : AndroidViewModel(application) {
     /** 发现失败时给最有用的那句提示：Android 16+ 的本地网络权限没给，扫什么都白搭。 */
     private fun discoveryErrorMessage(): String {
         if (!hasLocalNetworkPermission()) {
-            return "系统还没授予「本地网络」权限，无法扫描局域网。请到「设置 → 应用 → WatchLink → 权限」中允许"
+            return "系统还没授予「本地网络」权限，无法扫描局域网。请到「设置 → 应用 → 腕联 → 权限」中允许"
         }
         return "没有发现手表。请确认：① 手表「无线调试」已打开；② 手表已连上这个热点（" +
             "手表 Wi-Fi 里选「保持连接」）；③ 刚切换过网络的，把手表无线调试关掉再打开一次，" +
@@ -477,6 +565,13 @@ class WatchViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun hasLocalNetworkPermission(): Boolean {
         if (Build.VERSION.SDK_INT < 36) return true
+        // 有些 ROM 的系统清单里还没有这个权限，查不到就当作不受限。
+        // 否则 checkSelfPermission 恒为 DENIED，会把连接直接堵死，比弹窗更糟。
+        val declared = runCatching {
+            getApplication<Application>().packageManager
+                .getPermissionInfo(LOCAL_NETWORK_PERMISSION, 0)
+        }.isSuccess
+        if (!declared) return true
         return ContextCompat.checkSelfPermission(
             getApplication(),
             LOCAL_NETWORK_PERMISSION
@@ -781,24 +876,12 @@ class WatchViewModel(application: Application) : AndroidViewModel(application) {
             repo.disconnect()
             _state.update { it.copy(info = null, apps = emptyList(), appsLoading = false, appsError = null) }
 
-            val saved = prefs.device
-            if (saved != null && prefs.autoConnect && !manualDisconnect) {
-                emit("连接已断开，正在尝试重连")
-                val result = connectSmart(saved)
-                result.onSuccess { device ->
-                    manualDisconnect = false
-                    prefs.device = device
-                    _state.update { it.copy(savedDevice = device, paired = true) }
-                    emit("已自动重连 ${device.displayName}")
-                    log("自动重连成功 ${device.ip}:${device.connectPort}")
-                    loadInfo(silent = true)
-                    loadApps()
-                }.onFailure { error ->
-                    emit("重连失败：${error.message ?: "请手动连接"}")
-                    log("自动重连失败：${error.message}")
-                }
+            // 掉线后不再在后台自动重连：重连要访问局域网，Android 16 会再弹一次授权框，
+            // 而这时候用户多半不在连接页，弹窗只会莫名其妙。交给用户点「连接手表」触发。
+            if (manualDisconnect) {
+                emit("已断开连接")
             } else {
-                emit("连接已断开")
+                emit("连接已断开，点「连接手表」可重新连接")
             }
         }
     }

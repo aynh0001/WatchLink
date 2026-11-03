@@ -112,6 +112,34 @@ fun ConnectScreen(vm: WatchViewModel, onConnected: () -> Unit) {
         Spacer(Modifier.height(16.dp))
 
         SurfaceCard {
+            // 放在最上面：首次配对和已配对都要能看到，否则错误提示会指向一个不存在的按钮
+            if (!state.localNetGranted) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Brand.Warning.copy(alpha = 0.12f))
+                        .border(1.dp, Brand.Warning.copy(alpha = 0.35f), RoundedCornerShape(12.dp))
+                        .clickable { vm.requestLocalNetworkNow() }
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        Icons.Rounded.Wifi,
+                        contentDescription = null,
+                        tint = Brand.Warning,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        "未授予「本地网络」权限，点这里授权",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Brand.Warning
+                    )
+                }
+                Spacer(Modifier.height(12.dp))
+            }
+
             if (!state.paired) {
                 Text("首次配对", style = MaterialTheme.typography.titleMedium)
                 Spacer(Modifier.height(4.dp))
@@ -201,7 +229,7 @@ fun ConnectScreen(vm: WatchViewModel, onConnected: () -> Unit) {
                 )
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    "手表的调试端口每次重开无线调试都会变。点下面按钮会自动找回新端口，不用重新配对。",
+                    "打开应用不会自动连接——点下面按钮才会连。端口变了会自动找回，不用重新配对。",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -361,7 +389,7 @@ fun ConnectScreen(vm: WatchViewModel, onConnected: () -> Unit) {
                 Column(Modifier.weight(1f)) {
                     Text("自动发现设备", style = MaterialTheme.typography.titleSmall)
                     Text(
-                        "同一 Wi-Fi 下自动搜索手表端口",
+                        "打开后才扫描局域网，会请求「本地网络」权限",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
