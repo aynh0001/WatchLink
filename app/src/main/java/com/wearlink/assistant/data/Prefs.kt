@@ -100,6 +100,11 @@ class Prefs(context: Context) {
         get() = sp.getBoolean(KEY_NOTIF_ASKED, false)
         set(value) = sp.edit().putBoolean(KEY_NOTIF_ASKED, value).apply()
 
+    /** Android 16+ 的「本地网络」授权只申请一次，用户拒绝后不再反复弹。 */
+    var localNetAsked: Boolean
+        get() = sp.getBoolean(KEY_LOCAL_NET_ASKED, false)
+        set(value) = sp.edit().putBoolean(KEY_LOCAL_NET_ASKED, value).apply()
+
     /** 终端里执行过的命令，最新的一条在最前面。命令都是单行，直接用换行分隔即可。 */
     var terminalHistory: List<String>
         get() = sp.getString(KEY_TERM_HISTORY, "")
@@ -126,6 +131,7 @@ class Prefs(context: Context) {
         const val KEY_LAST_CONNECT_PORT = "last_connect_port"
         const val KEY_GUIDE_DISMISSED = "guide_dismissed"
         const val KEY_NOTIF_ASKED = "notif_asked"
+        const val KEY_LOCAL_NET_ASKED = "local_net_asked"
         const val KEY_TERM_HISTORY = "terminal_history"
     }
 }

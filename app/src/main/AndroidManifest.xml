@@ -17,6 +17,9 @@
         android:usesPermissionFlags="neverForLocation"
         android:minSdkVersion="33" />
 
+    <!-- Android 16+ 本地网络保护：没有该权限，局域网 mDNS 与 ADB 连接会被系统拦截 -->
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
+
     <application
         android:name=".WatchApp"
         android:allowBackup="false"

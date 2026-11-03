@@ -3,12 +3,14 @@ package com.wearlink.assistant
 import android.app.Application
 import android.content.ContentValues
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.graphics.drawable.toBitmap
 import androidx.lifecycle.AndroidViewModel
@@ -31,10 +33,13 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.firstOrNull
+import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
@@ -53,6 +58,7 @@ data class WatchUiState(
     val connectPort: String = "",
     val pairing: Boolean = false,
     val connecting: Boolean = false,
+    val searching: Boolean = false,
     val paired: Boolean = false,
     val error: String? = null,
 
@@ -95,6 +101,8 @@ class WatchViewModel(application: Application) : AndroidViewModel(application) {
     private val _state = MutableStateFlow(
         WatchUiState(
             savedDevice = prefs.device,
+            // 只要之前配对过就进入「已配对」态：密钥在 Keystore 里，不用再抄一次配对码
+            paired = prefs.device != null,
             ip = prefs.lastIp,
             pairPort = prefs.lastPairPort,
             code = prefs.lastCode,
@@ -128,13 +136,13 @@ class WatchViewModel(application: Application) : AndroidViewModel(application) {
             app.discovery.services.collect { list -> onDiscovered(list) }
         }
 
-        // 自动重连上次设备
+        // 自动重连上次设备：先用记住的端口，端口失效再自动找回
         val saved = prefs.device
         if (saved != null && prefs.autoConnect) {
             viewModelScope.launch {
-                _state.update { it.copy(connecting = true) }
-                val result = repo.connect(saved.ip, saved.connectPort)
-                _state.update { it.copy(connecting = false) }
+                _state.update { it.copy(connecting = true, searching = true) }
+                val result = connectSmart(saved)
+                _state.update { it.copy(connecting = false, searching = false) }
                 result.onSuccess { device ->
                     manualDisconnect = false
                     _state.update { s -> s.copy(device = device, paired = true, savedDevice = device) }
@@ -142,7 +150,7 @@ class WatchViewModel(application: Application) : AndroidViewModel(application) {
                     loadInfo(silent = true)
                     loadApps()
                 }.onFailure { error ->
-                    log("自动重连失败：${error.message}（手表端口可能已变化）")
+                    log("自动重连失败：${error.message}")
                 }
             }
         }
@@ -230,13 +238,38 @@ class WatchViewModel(application: Application) : AndroidViewModel(application) {
                 prefs.lastPairPort = current.pairPort
                 prefs.lastCode = ""
                 _state.update { it.copy(paired = true, error = null) }
-                emit("配对成功，请点击「连接手表」")
                 log("配对成功 ${current.ip}:$port")
-                // 配对成功后通常已能拿到连接端口，尝试自动填充
-                val connect = app.discovery.services.value.firstOrNull { !it.pairing }
-                if (connect != null) {
-                    _state.update { it.copy(connectPort = connect.port.toString()) }
+                emit("配对成功，正在建立连接…")
+
+                // 配对只是交换密钥，真正连上还得找连接端口；这里一步做完，用户不用再手动点
+                _state.update { it.copy(connecting = true, searching = true) }
+                val service = rediscoverConnect(current.ip)
+                if (service == null) {
+                    _state.update {
+                        it.copy(
+                            connecting = false,
+                            searching = false,
+                            error = if (hasLocalNetworkPermission()) {
+                                "已配对，但没找到连接端口。请确认手表「无线调试」页面已打开，然后点「重新扫描连接」"
+                            } else {
+                                discoveryErrorMessage()
+                            }
+                        )
+                    }
+                    log("配对成功，但未发现 _adb-tls-connect 服务")
+                    return@onSuccess
                 }
+                prefs.lastConnectPort = service.port.toString()
+                _state.update {
+                    it.copy(ip = service.host, connectPort = service.port.toString())
+                }
+                val conn = repo.connect(service.host, service.port)
+                _state.update { it.copy(connecting = false, searching = false) }
+                conn.onSuccess { device -> onConnected(device, "已连接 ${device.displayName}") }
+                    .onFailure { error ->
+                        _state.update { it.copy(error = error.message ?: "连接失败，请点「连接手表」重试") }
+                        log("配对后自动连接失败：${error.message}")
+                    }
             }.onFailure { error ->
                 _state.update { it.copy(error = error.message ?: "配对失败") }
                 log("配对失败：${error.message}")
@@ -261,39 +294,88 @@ class WatchViewModel(application: Application) : AndroidViewModel(application) {
             _state.update { it.copy(connecting = true, error = null) }
             val result = repo.connect(current.ip, port)
             _state.update { it.copy(connecting = false) }
-            result.onSuccess { device ->
-                manualDisconnect = false
-                prefs.lastConnectPort = port.toString()
-                prefs.device = device
-                _state.update { it.copy(paired = true, savedDevice = device, error = null) }
-                emit("已连接 ${device.displayName}")
-                log("已连接 ${device.ip}:$port")
-                loadInfo()
-                loadApps()
-            }.onFailure { error ->
-                _state.update { it.copy(error = error.message ?: "连接失败") }
-                log("连接失败：${error.message}")
-            }
+            result.onSuccess { device -> onConnected(device, "已连接 ${device.displayName}") }
+                .onFailure { error ->
+                    _state.update { it.copy(error = error.message ?: "连接失败") }
+                    log("连接失败：${error.message}")
+                }
         }
     }
 
+    /**
+     * 连接上次的设备：先试记住的端口，不通说明手表的 adbd 重启过、端口变了，
+     * 这时靠 mDNS 找回 `_adb-tls-connect` 的新端口直接连上——密钥早就配对过，不需要配对码。
+     */
     fun connectSaved() {
         val saved = _state.value.savedDevice ?: prefs.device ?: return
-        _state.update { it.copy(ip = saved.ip, connectPort = saved.connectPort.toString()) }
         viewModelScope.launch {
-            _state.update { it.copy(connecting = true, error = null) }
-            val result = repo.connect(saved.ip, saved.connectPort)
-            _state.update { it.copy(connecting = false) }
-            result.onSuccess {
-                manualDisconnect = false
-                prefs.device = it
-                _state.update { s -> s.copy(savedDevice = it, paired = true) }
-                emit("已重新连接 ${it.displayName}")
-                loadInfo()
-                loadApps()
-            }.onFailure { error ->
-                _state.update { it.copy(error = error.message ?: "连接失败") }
+            _state.update { it.copy(connecting = true, searching = true, error = null) }
+            val result = connectSmart(saved)
+            _state.update { it.copy(connecting = false, searching = false) }
+            result.onSuccess { device -> onConnected(device, "已重新连接 ${device.displayName}") }
+                .onFailure { error ->
+                    _state.update {
+                        it.copy(
+                            error = error.message
+                                ?: "连接失败，请确认手表已打开「无线调试」并与手机在同一网络"
+                        )
+                    }
+                    log("重新连接失败：${error.message}")
+                }
+        }
+    }
+
+    /** 强制丢弃缓存、重新扫描端口再连接（端口变化或换了网络时用）。 */
+    fun rescanAndConnect() {
+        viewModelScope.launch {
+            _state.update { it.copy(connecting = true, searching = true, error = null) }
+            ensureDiscovery()
+            val saved = _state.value.savedDevice ?: prefs.device
+            val service = rediscoverConnect(saved?.ip.orEmpty(), force = true)
+            if (service == null) {
+                _state.update {
+                    it.copy(
+                        connecting = false,
+                        searching = false,
+                        error = discoveryErrorMessage()
+                    )
+                }
+                return@launch
             }
+            prefs.lastConnectPort = service.port.toString()
+            _state.update { it.copy(ip = service.host, connectPort = service.port.toString()) }
+            val result = repo.connect(service.host, service.port)
+            _state.update { it.copy(connecting = false, searching = false) }
+            result.onSuccess { device -> onConnected(device, "已连接 ${device.displayName}") }
+                .onFailure { error ->
+                    _state.update { it.copy(error = error.message ?: "连接失败") }
+                }
+        }
+    }
+
+    /** 点扫描结果里的「连接」服务：已配对过就直接连，没配对过给出明确提示。 */
+    fun connectDiscovered(service: DiscoveredService) {
+        if (service.pairing) {
+            useService(service)
+            return
+        }
+        if (!_state.value.paired && prefs.device == null) {
+            _state.update {
+                it.copy(
+                    error = "这是连接端口，首次使用需要先配对：请在手表上打开「无线调试 → 使用配对码配对设备」"
+                )
+            }
+            return
+        }
+        _state.update { it.copy(ip = service.host, connectPort = service.port.toString(), error = null) }
+        viewModelScope.launch {
+            _state.update { it.copy(connecting = true) }
+            val result = repo.connect(service.host, service.port)
+            _state.update { it.copy(connecting = false) }
+            result.onSuccess { device -> onConnected(device, "已连接 ${device.displayName}") }
+                .onFailure { error ->
+                    _state.update { it.copy(error = error.message ?: "连接失败") }
+                }
         }
     }
 
@@ -301,11 +383,98 @@ class WatchViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { it.copy(paired = false, connectPort = "", error = null) }
     }
 
+    // ------------------------------------------------------------- 连接辅助
+
+    private fun onConnected(device: WatchDevice, message: String = "已连接 ${device.displayName}") {
+        manualDisconnect = false
+        prefs.device = device
+        prefs.lastIp = device.ip
+        prefs.lastConnectPort = device.connectPort.toString()
+        _state.update {
+            it.copy(
+                device = device,
+                savedDevice = device,
+                paired = true,
+                ip = device.ip,
+                connectPort = device.connectPort.toString(),
+                connecting = false,
+                searching = false,
+                error = null
+            )
+        }
+        emit(message)
+        log("已连接 ${device.displayName} ${device.ip}:${device.connectPort}")
+        loadInfo(silent = true)
+        loadApps()
+    }
+
+    /**
+     * 先按记住的端口连；连不上再靠 mDNS 找新端口。
+     * 手表的无线调试端口在 adbd 重启后会变，但配对密钥是持久的，所以只是「换端口」，不需要重新配对。
+     */
+    private suspend fun connectSmart(target: WatchDevice): Result<WatchDevice> {
+        val direct = repo.connect(target.ip, target.connectPort)
+        if (direct.isSuccess) return direct
+
+        log("端口 ${target.connectPort} 不可用，开始重新发现")
+        val service = rediscoverConnect(target.ip)
+            ?: return Result.failure(IOException(discoveryErrorMessage()))
+        if (service.host == target.ip && service.port == target.connectPort) return direct
+
+        prefs.lastConnectPort = service.port.toString()
+        _state.update { it.copy(ip = service.host, connectPort = service.port.toString()) }
+        log("发现新端口 ${service.host}:${service.port}")
+        return repo.connect(service.host, service.port)
+    }
+
+    /** 等 mDNS 报出连接端口。preferredIp 优先，找不到就退而取任意一台。 */
+    private suspend fun rediscoverConnect(
+        preferredIp: String,
+        force: Boolean = false
+    ): DiscoveredService? {
+        ensureDiscovery()
+        if (force) app.discovery.refresh()
+
+        fun pick(list: List<DiscoveredService>): DiscoveredService? =
+            list.firstOrNull { !it.pairing && preferredIp.isNotBlank() && it.host == preferredIp }
+                ?: list.firstOrNull { !it.pairing }
+
+        pick(app.discovery.services.value)?.let { return it }
+        return withTimeoutOrNull(DISCOVERY_WAIT_MS) {
+            app.discovery.services.mapNotNull { pick(it) }.firstOrNull()
+        }
+    }
+
+    private fun ensureDiscovery() {
+        if (!app.discovery.isRunning) app.discovery.start()
+        if (!_state.value.discoveryOn) {
+            _state.update { it.copy(discoveryOn = true, discovering = true) }
+        }
+    }
+
+    /** 发现失败时给最有用的那句提示：Android 16+ 的本地网络权限没给，扫什么都白搭。 */
+    private fun discoveryErrorMessage(): String {
+        if (!hasLocalNetworkPermission()) {
+            return "系统还没授予「本地网络」权限，无法扫描局域网。请到「设置 → 应用 → WatchLink → 权限」中允许"
+        }
+        return "没有发现手表。请确认手表「无线调试」已打开，且与手机处于同一网络；手机开热点时手表要连上这个热点"
+    }
+
+    private fun hasLocalNetworkPermission(): Boolean {
+        if (Build.VERSION.SDK_INT < 36) return true
+        return ContextCompat.checkSelfPermission(
+            getApplication(),
+            LOCAL_NETWORK_PERMISSION
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
     fun disconnect() {
         manualDisconnect = true
         repo.abortShell()
         repo.disconnect()
-        _state.update { it.copy(pairing = false, connecting = false, apps = emptyList(), info = null) }
+        _state.update {
+            it.copy(pairing = false, connecting = false, searching = false, apps = emptyList(), info = null)
+        }
         emit("已断开连接")
     }
 
@@ -600,7 +769,7 @@ class WatchViewModel(application: Application) : AndroidViewModel(application) {
             val saved = prefs.device
             if (saved != null && prefs.autoConnect && !manualDisconnect) {
                 emit("连接已断开，正在尝试重连")
-                val result = repo.connect(saved.ip, saved.connectPort)
+                val result = connectSmart(saved)
                 result.onSuccess { device ->
                     manualDisconnect = false
                     prefs.device = device
@@ -795,5 +964,11 @@ class WatchViewModel(application: Application) : AndroidViewModel(application) {
     private companion object {
         const val MAX_TERMINAL_ENTRIES = 30
         const val MAX_TERMINAL_HISTORY = 30
+
+        /** 等 mDNS 报出连接端口的时长。首轮查询 0.8 秒就会发出，正常一两秒内有结果。 */
+        const val DISCOVERY_WAIT_MS = 12_000L
+
+        /** Android 16+ 的本地网络权限。用字面量，避免低版本 SDK 上引用不到常量。 */
+        const val LOCAL_NETWORK_PERMISSION = "android.permission.ACCESS_LOCAL_NETWORK"
     }
 }

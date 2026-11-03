@@ -6,14 +6,14 @@
 
 ## 下载
 
-已编译的 APK 见 [Releases](https://github.com/aynh0001/WatchLink/releases/latest)：`WatchLink-1.0.2.apk`（同一签名证书，可覆盖安装旧版本）。
+已编译的 APK 见 [Releases](https://github.com/aynh0001/WatchLink/releases/latest)：`WatchLink-1.0.3.apk`（同一签名证书，可覆盖安装旧版本）。
 
 ## 功能
 
 | 模块 | 能力 |
 |---|---|
-| 无线配对 | mDNS 自动发现 `_adb-tls-pairing` / `_adb-tls-connect` 服务，输入 6 位配对码完成 SPAKE2 配对 |
-| 连接管理 | 配对后自动连接、断线按上次地址自动重连、心跳探活（10s 一次，防 NAT/息屏超时断链） |
+| 无线配对 | 自实现 mDNS（UDP 5353）扫描 `_adb-tls-pairing` / `_adb-tls-connect`，可绑定热点网卡；首次输入 6 位配对码完成 SPAKE2 配对 |
+| 连接管理 | **配对一次后免配对码**：先用记住的端口直连，端口变了自动靠 mDNS 找回新端口；断线自动重连；10s 心跳探活 |
 | 设备面板 | 型号、系统版本、电量、存储占用、屏幕分辨率与密度、音量 |
 | 应用库 | 列出手表已安装应用（含系统应用开关）、卸载、强制停止、清理缓存 |
 | 应用安装 | 从手机文件选择器选 APK，校验 minSdk 后推送到手表安装，支持覆盖安装与降级提示 |
@@ -23,6 +23,7 @@
 ## 技术要点
 
 - **协议层不重复造轮子**：接入 [`kadb`](https://github.com/flyfishxu/Kadb)（TLS + SPAKE2 配对、shell v2、sync、install），在其上做会话管理与 UI。
+- **自己实现 DNS-SD**：系统 `NsdManager` 只能绑默认网络，手机开热点时完全收不到报文。改为自收发 UDP 5353、自行解析 PTR/SRV/A/AAAA，显式绑定每张网卡（wlan0、ap0），并支持运行中新增网卡补 join；系统 NsdManager 作为第二通道并行兜底。
 - **ADB 主机私钥加密落盘**：使用 Android Keystore 的 AES-256-GCM 加密存储，重启手机后无需重新配对。
 - **终端流式输出**：走 shell v2 原始字节流，边读边回调；对端不支持 v2 时降级为一次性 `shell()`。输出按字节累积后统一 UTF-8 解码，避免中文被协议分包切断产生乱码；带 60s 看门狗、32K 字符上限、手动 `abortShell()` 三重刹车。
 - **危险命令拦截**：`rm -rf /`、`dd of=/dev/block`、`mkfs`、`pm uninstall` 系统包等规则前置校验，纯函数实现并配单元测试。
@@ -72,8 +73,10 @@ app/src/main/java/com/wearlink/assistant/
 ├── core/
 │   ├── AdbRepository.kt         ADB 会话封装（连接、shell、安装、设备信息）
 │   ├── AdbSessionService.kt     前台服务，保活与超时处理
+│   ├── DnsSd.kt                 mDNS 报文编解码（PTR/SRV/A/AAAA、名称压缩）
+│   ├── MdnsScanner.kt           UDP 5353 扫描器，按网卡绑定，支持热点
 │   ├── EncryptedKeyStore.kt     Keystore AES-GCM 加密的私钥存储
-│   └── MdnsDiscovery.kt         mDNS 服务发现（配对/连接端口区分）
+│   └── MdnsDiscovery.kt         双通道发现（自实现 + NsdManager），合并去重
 ├── data/
 │   ├── CommandGuard.kt          危险命令规则（纯函数，可单测）
 │   ├── ShellInput.kt            命令行编辑（历史、光标、补全）
@@ -89,6 +92,7 @@ app/src/main/java/com/wearlink/assistant/
 - 依赖 `kadb` 的 shell v2 实现，部分 Wear OS 版本可能不支持 v2 特性，会自动降级但输出为一次性返回。
 - 同一时间只支持连接一台手表。
 - 部分系统应用卸载/停止会因权限不足失败，属预期行为。
+- Android 16+ 必须授予「本地网络」权限（`ACCESS_LOCAL_NETWORK`）；热点场景下若有 ROM 拦截 ap0 组播，需手动填写 IP + 端口。
 
 ## 免责声明
 

@@ -72,6 +72,7 @@ import com.wearlink.assistant.ui.theme.Brand
 fun ConnectScreen(vm: WatchViewModel, onConnected: () -> Unit) {
     val state by vm.state.collectAsStateWithLifecycle()
     var showGuide by remember { mutableStateOf(false) }
+    var manualInput by remember { mutableStateOf(false) }
 
     val step = when {
         state.isConnected || state.paired -> 2
@@ -106,64 +107,202 @@ fun ConnectScreen(vm: WatchViewModel, onConnected: () -> Unit) {
         Spacer(Modifier.height(16.dp))
 
         SurfaceCard {
-            Text("手表无线调试信息", style = MaterialTheme.typography.titleMedium)
-            Spacer(Modifier.height(4.dp))
-            Text(
-                "手表「开发者选项 → 无线调试」中可查看以下信息",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Spacer(Modifier.height(14.dp))
-
-            WatchTextField(
-                value = state.ip,
-                onValueChange = vm::setIp,
-                label = "手表 IP 地址",
-                placeholder = "192.168.1.23",
-                keyboardType = KeyboardType.Text
-            )
-
-            Spacer(Modifier.height(10.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                WatchTextField(
-                    value = state.pairPort,
-                    onValueChange = vm::setPairPort,
-                    label = "配对端口",
-                    placeholder = "37851",
-                    keyboardType = KeyboardType.Number,
-                    modifier = Modifier.weight(0.85f)
+            if (!state.paired) {
+                Text("首次配对", style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "手表「开发者选项 → 无线调试 → 使用配对码配对设备」里能看到下面三项",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                WatchTextField(
-                    value = state.code,
-                    onValueChange = vm::setCode,
-                    label = "配对码",
-                    placeholder = "6 位数字",
-                    keyboardType = KeyboardType.Number,
-                    modifier = Modifier.weight(1f)
-                )
-            }
+                Spacer(Modifier.height(14.dp))
 
-            if (state.paired) {
+                WatchTextField(
+                    value = state.ip,
+                    onValueChange = vm::setIp,
+                    label = "手表 IP 地址",
+                    placeholder = "192.168.1.23",
+                    keyboardType = KeyboardType.Text
+                )
+
                 Spacer(Modifier.height(10.dp))
-                WatchTextField(
-                    value = state.connectPort,
-                    onValueChange = vm::setConnectPort,
-                    label = "连接端口",
-                    placeholder = "无线调试主页面的端口",
-                    keyboardType = KeyboardType.Number
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    WatchTextField(
+                        value = state.pairPort,
+                        onValueChange = vm::setPairPort,
+                        label = "配对端口",
+                        placeholder = "37851",
+                        keyboardType = KeyboardType.Number,
+                        modifier = Modifier.weight(0.85f)
+                    )
+                    WatchTextField(
+                        value = state.code,
+                        onValueChange = vm::setCode,
+                        label = "配对码",
+                        placeholder = "6 位数字",
+                        keyboardType = KeyboardType.Number,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "配对码只在「使用配对码配对设备」页面显示。只需配对一次，之后连接都不用再输。",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                Spacer(Modifier.height(6.dp))
+
+                Spacer(Modifier.height(16.dp))
+
+                GradientButton(
+                    text = "配对并连接",
+                    modifier = Modifier.fillMaxWidth(),
+                    icon = Icons.Rounded.Link,
+                    loading = state.pairing || (state.connecting && state.searching),
+                    enabled = state.ip.isNotBlank() && state.pairPort.isNotBlank() && state.code.length == 6,
+                    onClick = vm::pair
+                )
+            } else {
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        Modifier
+                            .size(32.dp)
+                            .clip(RoundedCornerShape(11.dp))
+                            .background(Brand.Success.copy(alpha = 0.14f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            Icons.Rounded.Check,
+                            contentDescription = null,
+                            tint = Brand.Success,
+                            modifier = Modifier.size(17.dp)
+                        )
+                    }
+                    Spacer(Modifier.width(10.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text("已配对 · 无需配对码", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            state.savedDevice?.displayName ?: "Galaxy Watch",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    "${state.ip.ifBlank { "—" }}:${state.connectPort.ifBlank { "—" }}",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = Brand.Mint
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "手表的调试端口每次重开无线调试都会变。点下面按钮会自动找回新端口，不用重新配对。",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                Spacer(Modifier.height(16.dp))
+
+                GradientButton(
+                    text = "连接手表",
+                    modifier = Modifier.fillMaxWidth(),
+                    icon = Icons.Rounded.Watch,
+                    loading = state.connecting,
+                    enabled = !state.connecting,
+                    onClick = vm::connectSaved
+                )
+
+                if (state.searching) {
+                    Spacer(Modifier.height(8.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(13.dp),
+                            strokeWidth = 1.6.dp,
+                            color = Brand.Mint
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            "正在查找手表的新端口…",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Brand.Mint
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable { vm.rescanAndConnect() }
+                        .padding(vertical = 8.dp),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     Icon(
-                        Icons.Rounded.Check,
+                        Icons.Rounded.Refresh,
                         contentDescription = null,
-                        tint = Brand.Success,
-                        modifier = Modifier.size(14.dp)
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(15.dp)
                     )
                     Spacer(Modifier.width(6.dp))
                     Text(
-                        "已配对，端口与配对端口不同，请回手表主界面查看",
-                        style = MaterialTheme.typography.labelSmall,
+                        "重新扫描连接",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable { manualInput = !manualInput }
+                        .padding(vertical = 6.dp),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        if (manualInput) "收起手动输入" else "手动指定 IP 与端口",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                if (manualInput) {
+                    Spacer(Modifier.height(8.dp))
+                    WatchTextField(
+                        value = state.ip,
+                        onValueChange = vm::setIp,
+                        label = "手表 IP 地址",
+                        placeholder = "192.168.1.23",
+                        keyboardType = KeyboardType.Text
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    WatchTextField(
+                        value = state.connectPort,
+                        onValueChange = vm::setConnectPort,
+                        label = "连接端口",
+                        placeholder = "手表无线调试页显示的端口",
+                        keyboardType = KeyboardType.Number
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    GhostButton("直接连接", Modifier.fillMaxWidth()) { vm.connect() }
+                }
+
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable { vm.resetPairing() }
+                        .padding(vertical = 6.dp),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "换一台手表 / 重新配对",
+                        style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
@@ -184,51 +323,6 @@ fun ConnectScreen(vm: WatchViewModel, onConnected: () -> Unit) {
                         text = error,
                         style = MaterialTheme.typography.bodySmall,
                         color = Brand.Danger
-                    )
-                }
-            }
-
-            Spacer(Modifier.height(16.dp))
-
-            if (!state.paired) {
-                GradientButton(
-                    text = "开始配对",
-                    modifier = Modifier.fillMaxWidth(),
-                    icon = Icons.Rounded.Link,
-                    loading = state.pairing,
-                    enabled = state.ip.isNotBlank() && state.pairPort.isNotBlank() && state.code.length == 6,
-                    onClick = vm::pair
-                )
-            } else {
-                GradientButton(
-                    text = "连接手表",
-                    modifier = Modifier.fillMaxWidth(),
-                    icon = Icons.Rounded.Watch,
-                    loading = state.connecting,
-                    enabled = state.connectPort.isNotBlank(),
-                    onClick = { vm.connect() }
-                )
-                Spacer(Modifier.height(8.dp))
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .clickable { vm.resetPairing() }
-                        .padding(vertical = 8.dp),
-                    horizontalArrangement = Arrangement.Center,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(
-                        Icons.Rounded.Refresh,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(15.dp)
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        "重新配对（端口或配对码已变化）",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }
@@ -278,25 +372,36 @@ fun ConnectScreen(vm: WatchViewModel, onConnected: () -> Unit) {
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 Spacer(Modifier.height(8.dp))
                 if (state.discovered.isEmpty()) {
-                    Row(
-                        Modifier.fillMaxWidth().padding(vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(15.dp),
-                            strokeWidth = 2.dp,
-                            color = Brand.Mint
-                        )
-                        Spacer(Modifier.width(10.dp))
+                    Column {
+                        Row(
+                            Modifier.fillMaxWidth().padding(vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(15.dp),
+                                strokeWidth = 2.dp,
+                                color = Brand.Mint
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Text(
+                                "正在搜索同网段设备…",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                         Text(
-                            "正在搜索同网段设备…",
-                            style = MaterialTheme.typography.bodySmall,
+                            "手机开热点时也能搜到。若一直没有结果：确认手表「无线调试」已打开、" +
+                                "手表已连上本机热点；也可以在上方手动填写 IP 和端口。",
+                            style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 } else {
                     state.discovered.forEach { service ->
-                        DiscoveredRow(service) { vm.useService(service) }
+                        DiscoveredRow(
+                            service = service,
+                            action = if (service.pairing) "填入" else "连接"
+                        ) { vm.connectDiscovered(service) }
                     }
                 }
             }
@@ -439,7 +544,7 @@ private fun WatchTextField(
 }
 
 @Composable
-private fun DiscoveredRow(service: DiscoveredService, onUse: () -> Unit) {
+private fun DiscoveredRow(service: DiscoveredService, action: String, onUse: () -> Unit) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -477,7 +582,7 @@ private fun DiscoveredRow(service: DiscoveredService, onUse: () -> Unit) {
             )
         }
         Text(
-            "填入",
+            action,
             style = MaterialTheme.typography.labelMedium,
             color = Brand.Mint
         )

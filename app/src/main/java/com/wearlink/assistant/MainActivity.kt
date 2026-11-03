@@ -26,6 +26,11 @@ class MainActivity : ComponentActivity() {
     private val notificationPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
+    private val localNetworkPermission =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (!granted) vm.log("未授予本地网络权限，可能搜不到手表或连不上")
+        }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -38,6 +43,16 @@ class MainActivity : ComponentActivity() {
             // 只问一次：反复弹窗会被用户当成骚扰，后续可在「应用信息 / 权限」里手动开启
             prefs.notifAsked = true
             notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+
+        // Android 16 起访问局域网需要单独授权（本地网络保护）。没有它，连 Wi-Fi 与热点场景
+        // 的 mDNS 组播和 ADB 连接都可能被系统静默拦截，表现就是「扫不到手表」。
+        if (Build.VERSION.SDK_INT >= 36 &&
+            checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) != PackageManager.PERMISSION_GRANTED &&
+            !prefs.localNetAsked
+        ) {
+            prefs.localNetAsked = true
+            localNetworkPermission.launch(Manifest.permission.ACCESS_LOCAL_NETWORK)
         }
 
         captureIntent(intent)
