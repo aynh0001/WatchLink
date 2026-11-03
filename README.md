@@ -4,6 +4,10 @@
 
 > 目标机型：一加 13 / ColorOS 17（Android 17，API 37），兼容 Android 8.0（API 26）及以上。
 
+## 下载
+
+已编译的 APK 见 [Releases](https://github.com/aynh0001/WatchLink/releases/latest)：`WatchLink-1.0.2.apk`（同一签名证书，可覆盖安装旧版本）。
+
 ## 功能
 
 | 模块 | 能力 |
