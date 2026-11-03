@@ -16,6 +16,7 @@ import androidx.core.graphics.drawable.toBitmap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.wearlink.assistant.core.AdbRepository
+import com.wearlink.assistant.core.NetDiag
 import com.wearlink.assistant.data.ApkMeta
 import com.wearlink.assistant.data.ConnState
 import com.wearlink.assistant.data.DeviceInfo
@@ -62,7 +63,7 @@ data class WatchUiState(
     val paired: Boolean = false,
     val error: String? = null,
 
-    val discoveryOn: Boolean = false,
+    val discoveryOn: Boolean = true,
     val discovering: Boolean = false,
     val discovered: List<DiscoveredService> = emptyList(),
 
@@ -136,6 +137,10 @@ class WatchViewModel(application: Application) : AndroidViewModel(application) {
             app.discovery.services.collect { list -> onDiscovered(list) }
         }
 
+        // 一进应用就开始扫：用户切到「连接」页时列表里通常已经有结果了，
+        // 而不是等他打开开关才开始第一轮查询
+        viewModelScope.launch { app.discovery.start() }
+
         // 自动重连上次设备：先用记住的端口，端口失效再自动找回
         val saved = prefs.device
         if (saved != null && prefs.autoConnect) {
@@ -181,9 +186,16 @@ class WatchViewModel(application: Application) : AndroidViewModel(application) {
             val pairingService = list.firstOrNull { it.pairing }
             val connectService = list.firstOrNull { !it.pairing }
             val anyHost = (pairingService ?: connectService)?.host
+            // 换了网络（比如从家里 Wi-Fi 切到手机热点）后，表单里还留着旧网段的 IP，
+            // 这时候直接用手表的真实地址覆盖，否则用户点连接一定失败
+            val staleIp = current.ip.isNotBlank() && NetDiag.subnetMismatchHint(current.ip) != null
             current.copy(
                 discovered = list,
-                ip = if (current.ip.isBlank() && anyHost != null) anyHost else current.ip,
+                ip = when {
+                    current.ip.isBlank() -> anyHost ?: current.ip
+                    staleIp && anyHost != null -> anyHost
+                    else -> current.ip
+                },
                 pairPort = if (current.pairPort.isBlank() && pairingService != null) pairingService.port.toString() else current.pairPort,
                 connectPort = if (current.connectPort.isBlank() && connectService != null) connectService.port.toString() else current.connectPort
             )
@@ -331,7 +343,8 @@ class WatchViewModel(application: Application) : AndroidViewModel(application) {
             _state.update { it.copy(connecting = true, searching = true, error = null) }
             ensureDiscovery()
             val saved = _state.value.savedDevice ?: prefs.device
-            val service = rediscoverConnect(saved?.ip.orEmpty(), force = true)
+            // 上面已经 refresh 过了，这里不要再刷一次，否则会把刚开始的扫描结果清掉
+            val service = rediscoverConnect(saved?.ip.orEmpty(), force = false)
             if (service == null) {
                 _state.update {
                     it.copy(
@@ -457,7 +470,9 @@ class WatchViewModel(application: Application) : AndroidViewModel(application) {
         if (!hasLocalNetworkPermission()) {
             return "系统还没授予「本地网络」权限，无法扫描局域网。请到「设置 → 应用 → WatchLink → 权限」中允许"
         }
-        return "没有发现手表。请确认手表「无线调试」已打开，且与手机处于同一网络；手机开热点时手表要连上这个热点"
+        return "没有发现手表。请确认：① 手表「无线调试」已打开；② 手表已连上这个热点（" +
+            "手表 Wi-Fi 里选「保持连接」）；③ 刚切换过网络的，把手表无线调试关掉再打开一次，" +
+            "让它的调试端口绑定到新网段"
     }
 
     private fun hasLocalNetworkPermission(): Boolean {
@@ -966,7 +981,7 @@ class WatchViewModel(application: Application) : AndroidViewModel(application) {
         const val MAX_TERMINAL_HISTORY = 30
 
         /** 等 mDNS 报出连接端口的时长。首轮查询 0.8 秒就会发出，正常一两秒内有结果。 */
-        const val DISCOVERY_WAIT_MS = 12_000L
+        const val DISCOVERY_WAIT_MS = 8_000L
 
         /** Android 16+ 的本地网络权限。用字面量，避免低版本 SDK 上引用不到常量。 */
         const val LOCAL_NETWORK_PERMISSION = "android.permission.ACCESS_LOCAL_NETWORK"

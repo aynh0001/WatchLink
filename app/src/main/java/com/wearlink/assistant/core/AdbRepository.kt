@@ -16,7 +16,10 @@ import com.wearlink.assistant.data.InstalledApp
 import com.wearlink.assistant.data.WatchDevice
 import com.wearlink.assistant.data.WatchNames
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -27,6 +30,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import okio.Buffer
 import okio.ForwardingSource
 import okio.source
@@ -55,6 +59,12 @@ class AdbRepository(private val context: Context) {
 
     private val connectLock = Mutex()
 
+    /**
+     * 配对用的独立作用域：Kadb.pair() 内部是阻塞 Socket，协程取消打断不了它，
+     * 只能放在这里跑、由外层超时放弃等待，避免 UI 一直转圈。
+     */
+    private val pairScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     @Volatile
     private var kadb: Kadb? = null
 
@@ -82,9 +92,30 @@ class AdbRepository(private val context: Context) {
                 require(ip.isNotBlank()) { "请填写手表的 IP 地址" }
                 require(pairPort in 1..65535) { "配对端口不正确" }
                 require(code.length == 6 && code.all { it.isDigit() }) { "配对码为手表上显示的 6 位数字" }
-                Kadb.pair(ip.trim(), pairPort, code.trim())
+
+                val host = ip.trim()
+                // Kadb.pair() 内部是 new Socket(host, port) + startHandshake()，两者都没有超时。
+                // 网络不通时它会卡到系统 SYN 重试耗尽（约两分钟），界面上就是一直转圈。
+                // 先用 1.5 秒探一次端口，不通立刻给结论。
+                val probe = NetDiag.probeTcp(host, pairPort, 1500)
+                if (probe != NetDiag.Probe.OPEN) {
+                    throw LocalizedException(NetDiag.describeProbe(probe, host, pairPort))
+                }
+
+                // 端口通了仍可能卡在 TLS / SPAKE2，用 async + 超时兜底，保证按钮不会无限转圈
+                val task = pairScope.async { Kadb.pair(host, pairPort, code.trim()) }
+                val outcome = withTimeoutOrNull(PAIR_TIMEOUT_MS) { task.await() }
+                if (outcome == null) {
+                    task.cancel()
+                    throw LocalizedException(
+                        "配对超时（${PAIR_TIMEOUT_MS / 1000} 秒无响应）。" +
+                            "请确认手表「使用配对码配对设备」页面没有自动关闭、配对码是最新显示的，然后重新配对"
+                    )
+                }
             }.recoverCatching { error ->
-                throw IOException(friendlyError(error), error)
+                if (error is CancellationException && error !is TimeoutCancellationException) throw error
+                if (error is LocalizedException) throw error
+                throw LocalizedException(enrichError(friendlyError(error), error, ip.trim(), pairPort))
             }
         }
 
@@ -96,6 +127,16 @@ class AdbRepository(private val context: Context) {
 
                 _state.value = ConnState.CONNECTING
                 closeSession()
+
+                // 先花 1.2 秒确认端口上真的有服务。热点场景里 IP 写错时，
+                // 不预检就要等 Kadb 的 10 秒连接超时才报错，体验上像卡死。
+                val probe = NetDiag.probeTcp(ip.trim(), port, 1200)
+                if (probe == NetDiag.Probe.REFUSED ||
+                    probe == NetDiag.Probe.TIMEOUT ||
+                    probe == NetDiag.Probe.UNREACHABLE
+                ) {
+                    throw LocalizedException(NetDiag.describeProbe(probe, ip.trim(), port))
+                }
 
                 val instance = Kadb.create(
                     host = ip.trim(),
@@ -133,7 +174,8 @@ class AdbRepository(private val context: Context) {
                 closeSession()
                 _device.value = null
                 _state.value = ConnState.DISCONNECTED
-                throw IOException(friendlyError(error), error)
+                if (error is LocalizedException) throw error
+                throw LocalizedException(enrichError(friendlyError(error), error, ip.trim(), port))
             }
         }
     }
@@ -599,8 +641,36 @@ class AdbRepository(private val context: Context) {
         }
     }
 
+    /**
+     * 网络类失败时补一句「为什么」：手机开热点最常见的坑是手表报的 IP 还停在上一张 Wi-Fi 的网段，
+     * 这时 TCP 必然不通，但原始报错只有一句 timeout，用户无从判断。
+     */
+    private fun enrichError(base: String, error: Throwable, ip: String, port: Int): String {
+        val networkish = error is java.net.SocketTimeoutException ||
+            error is java.net.ConnectException ||
+            error is java.net.NoRouteToHostException ||
+            error is TimeoutCancellationException ||
+            error.message?.contains("timed out", true) == true ||
+            error.message?.contains("timeout", true) == true
+        if (!networkish) return base
+
+        // 端口拒绝连接已经说明了原因（端口变了），网段信息反而干扰
+        if (error is java.net.ConnectException &&
+            error.message?.contains("refused", true) == true
+        ) return base
+
+        NetDiag.subnetMismatchHint(ip)?.let { return it }
+        return base
+    }
+
+    /** 已经是给用户看的中文提示，不要再被 [friendlyError] 二次翻译。 */
+    private class LocalizedException(message: String) : IOException(message)
+
     companion object {
         private const val CONNECT_TIMEOUT_MS = 30_000L
+
+        /** 配对整体超时。超过这个时间还没握手完，基本可以确定手表侧卡住了。 */
+        private const val PAIR_TIMEOUT_MS = 20_000L
 
         /** 单条命令的兜底超时，避免 logcat / top 这类长驻命令把通道占死。 */
         const val SHELL_TIMEOUT_MS = 60_000L

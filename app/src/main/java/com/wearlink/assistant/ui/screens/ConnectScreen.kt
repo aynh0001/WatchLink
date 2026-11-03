@@ -56,6 +56,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.wearlink.assistant.WatchViewModel
+import com.wearlink.assistant.core.NetDiag
 import com.wearlink.assistant.data.ConnState
 import com.wearlink.assistant.data.DiscoveredService
 import com.wearlink.assistant.ui.components.GhostButton
@@ -73,6 +74,10 @@ fun ConnectScreen(vm: WatchViewModel, onConnected: () -> Unit) {
     val state by vm.state.collectAsStateWithLifecycle()
     var showGuide by remember { mutableStateOf(false) }
     var manualInput by remember { mutableStateOf(false) }
+    // 网卡列表会随热点开关变化，扫描状态一变就重新读一次
+    val localSubnets = remember(state.discoveryOn, state.searching, state.discovered.size) {
+        NetDiag.subnetSummary()
+    }
 
     val step = when {
         state.isConnected || state.paired -> 2
@@ -286,6 +291,12 @@ fun ConnectScreen(vm: WatchViewModel, onConnected: () -> Unit) {
                         placeholder = "手表无线调试页显示的端口",
                         keyboardType = KeyboardType.Number
                     )
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "本机网段：$localSubnets",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                     Spacer(Modifier.height(10.dp))
                     GhostButton("直接连接", Modifier.fillMaxWidth()) { vm.connect() }
                 }
@@ -384,13 +395,19 @@ fun ConnectScreen(vm: WatchViewModel, onConnected: () -> Unit) {
                             )
                             Spacer(Modifier.width(10.dp))
                             Text(
-                                "正在搜索同网段设备…",
+                                "正在扫描本机各网段…",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                         Text(
-                            "手机开热点时也能搜到。若一直没有结果：确认手表「无线调试」已打开、" +
+                            "逐台探测：$localSubnets",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            "开热点也能搜到。若一直没有结果：确认手表「无线调试」已打开、" +
                                 "手表已连上本机热点；也可以在上方手动填写 IP 和端口。",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant

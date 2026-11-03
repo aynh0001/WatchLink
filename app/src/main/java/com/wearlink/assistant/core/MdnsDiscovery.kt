@@ -158,7 +158,11 @@ class MdnsDiscovery(private val context: Context) {
             if (!running) return
             val resolved = resolveOnce(info)
             if (resolved != null) {
-                val host = resolved.host?.hostAddress ?: return
+                val address = resolved.host ?: return
+                // 只接受 IPv4：手表报的 IPv6 多是 fe80:: 链路本地地址，没有 zone id 连不通，
+                // 这类结果交给自建扫描器（它只认 A 记录）处理
+                if (address !is java.net.Inet4Address) return
+                val host = address.hostAddress ?: return
                 val service = DiscoveredService(
                     name = resolved.serviceName ?: host,
                     host = host,

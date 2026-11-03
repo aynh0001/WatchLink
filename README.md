@@ -6,7 +6,7 @@
 
 ## 下载
 
-已编译的 APK 见 [Releases](https://github.com/aynh0001/WatchLink/releases/latest)：`WatchLink-1.0.3.apk`（同一签名证书，可覆盖安装旧版本）。
+已编译的 APK 见 [Releases](https://github.com/aynh0001/WatchLink/releases/latest)：`WatchLink-1.0.4.apk`（同一签名证书，可覆盖安装旧版本）。
 
 ## 功能
 
