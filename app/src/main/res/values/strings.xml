@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">腕联</string>
+    <string name="app_name_en">WatchLink</string>
+    <string name="notif_channel_session">连接保活</string>
+    <string name="notif_session_title">腕联 · 已连接手表</string>
+    <string name="notif_action_disconnect">断开</string>
+</resources>

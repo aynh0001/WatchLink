@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- 外圈：手表表壳 -->
+    <path
+        android:pathData="M54,28 A26,26 0 1,1 53.98,28 Z"
+        android:strokeColor="#00E5C0"
+        android:strokeWidth="2.4"
+        android:fillColor="#00000000" />
+
+    <!-- 表盘 -->
+    <path
+        android:pathData="M44,42 h20 a5,5 0 0 1 5,5 v14 a5,5 0 0 1 -5,5 h-20 a5,5 0 0 1 -5,-5 v-14 a5,5 0 0 1 5,-5 z"
+        android:fillColor="#0E1520"
+        android:strokeColor="#3D8BFF"
+        android:strokeWidth="2" />
+
+    <!-- 表冠 -->
+    <path
+        android:pathData="M77,50 h3 a2,2 0 0 1 2,2 v6 a2,2 0 0 1 -2,2 h-3 z"
+        android:fillColor="#00E5C0" />
+
+    <!-- 内部指针 -->
+    <path
+        android:pathData="M54,49 v7 h-5"
+        android:strokeColor="#00E5C0"
+        android:strokeWidth="2.2"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000" />
+</vector>
